@@ -6,8 +6,11 @@ local. Compara el tamaño y la fecha de cada archivo mensual de la DIAN con los
 ya procesados en `data/manifest.json` y solo procesa los nuevos o cambiados:
 
 1. Descarga los totales de control y los meses que cambiaron.
-2. Convierte cada mes a parquet y lo valida contra los totales de control. Si
-   un mes no coincide, se detiene sin publicar nada.
+2. Convierte cada mes a parquet y lo valida contra los totales de control. Un
+   mes que no coincide se deja afuera: las tablas conservan su versión
+   anterior, no se anota en el manifest (así se reintenta en la corrida
+   siguiente) y el proceso termina con error para que se note, después de
+   procesar el resto.
 3. Rehace las tablas de los años afectados: parte de la tabla publicada del
    año (o la local), le quita los meses que cambiaron y les agrega su versión
    nueva. Así no hace falta volver a bajar de la DIAN el año entero.
@@ -45,6 +48,7 @@ from colombia_dian_comex.build import (
     year_coverage,
 )
 from colombia_dian_comex.pipeline import (
+    ControlCheck,
     Flow,
     RemoteFile,
     convert_month_to_parquet,
@@ -141,6 +145,32 @@ class MonthRecord:
 
 # Manifest: flow -> yyyymm (as text, for JSON) -> record.
 Manifest = dict[str, dict[str, MonthRecord]]
+
+
+@dataclass(frozen=True)
+class FailedMonth:
+    """Mes que no coincidió con los totales de control y quedó sin procesar.
+
+    Attributes:
+        remote: Archivo de la DIAN del mes.
+        checks: Comparaciones que fallaron.
+    """
+
+    remote: RemoteFile
+    checks: list[ControlCheck]
+
+
+@dataclass(frozen=True)
+class UpdateResult:
+    """Resultado de una actualización.
+
+    Attributes:
+        processed: Meses procesados, del más viejo al más nuevo.
+        failed: Meses dejados afuera por no coincidir con los totales de control.
+    """
+
+    processed: list[RemoteFile]
+    failed: list[FailedMonth]
 
 
 def load_manifest() -> Manifest:
@@ -303,18 +333,23 @@ def rebuild_year(flow: Flow, year: int, periods: list[int]) -> Path:
     return path
 
 
-def update(max_bytes: float) -> list[RemoteFile]:
+def update(max_bytes: float) -> UpdateResult:
     """Process every monthly file that is new or changed on DIAN's site.
+
+    A month that doesn't match DIAN's control totals is left out: the tables
+    keep its previous version and the manifest doesn't record it, so the next
+    run tries it again. The other months are processed as usual.
 
     Args:
         max_bytes: Most bytes of DIAN files to process in this run.
 
     Returns:
-        The files processed, oldest month first; empty if nothing changed.
+        The months processed and the months left out; both empty if nothing
+        changed.
 
     Raises:
-        ValueError: If a month doesn't match DIAN's control totals, or its
-            columns aren't in mapeo_columnas.csv.
+        ValueError: If a month's columns aren't in mapeo_columnas.csv, or a
+            rebuilt table doesn't match DIAN's control totals.
     """
     manifest = load_manifest()
     pending = pending_files(manifest, max_bytes)
@@ -322,9 +357,8 @@ def update(max_bytes: float) -> list[RemoteFile]:
         "Archivos nuevos o corregidos en la DIAN: %s",
         [remote.name for remote in pending] or "ninguno",
     )
-    if not pending:
-        return []
 
+    failed: list[FailedMonth] = []
     for flow in {remote.flow for remote in pending}:
         totals = download_file(
             next(r for r in list_remote_files(flow) if r.is_control_totals)
@@ -333,27 +367,36 @@ def update(max_bytes: float) -> list[RemoteFile]:
         for remote in [r for r in pending if r.flow == flow]:
             assert remote.period is not None
             convert_month_to_parquet(flow, remote.period, download_file(remote))
-            failed = [
+            checks = [
                 check
                 for check in validate_month(flow, remote.period, df_totals)
                 if not check.ok
             ]
-            if failed:
-                raise ValueError(
-                    f"{remote.name} no coincide con los totales de control de la DIAN: {failed}"
+            if checks:
+                logger.error(
+                    "%s no coincide con los totales de control de la DIAN; se deja "
+                    "afuera y las tablas conservan su versión anterior: %s",
+                    remote.name,
+                    checks,
                 )
+                failed.append(FailedMonth(remote=remote, checks=checks))
+
+    failed_names = {month.remote.name for month in failed}
+    processed = [remote for remote in pending if remote.name not in failed_names]
+    if not processed:
+        return UpdateResult(processed=[], failed=failed)
 
     coverage_path = utils.data_processed_dir(COVERAGE_FILENAME)
     if not coverage_path.exists():
         download_release_asset(COVERAGE_FILENAME)
     years = sorted(
-        {(remote.flow, remote.period // 100) for remote in pending if remote.period}
+        {(remote.flow, remote.period // 100) for remote in processed if remote.period}
     )
     coverages = []
     for flow, year in years:
         periods = [
             remote.period
-            for remote in pending
+            for remote in processed
             if remote.flow == flow and remote.period and remote.period // 100 == year
         ]
         logger.info("Rehaciendo %s %d (meses %s)...", flow, year, periods)
@@ -375,7 +418,7 @@ def update(max_bytes: float) -> list[RemoteFile]:
     update_coverage(pl.concat(coverages))
 
     processed_at = _today()
-    for remote in pending:
+    for remote in processed:
         assert remote.period is not None
         records = manifest[remote.flow.value]
         old = records.get(str(remote.period))
@@ -402,7 +445,7 @@ def update(max_bytes: float) -> list[RemoteFile]:
             previous=previous,
         )
     save_manifest(manifest)
-    return pending
+    return UpdateResult(processed=processed, failed=failed)
 
 
 def _write_github_outputs(outputs: dict[str, str]) -> None:
@@ -426,7 +469,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             usan los de `sys.argv`.
 
     Returns:
-        Código de salida del proceso: 0 si la actualización terminó bien.
+        Código de salida del proceso: 0 si la actualización terminó bien; 1 si
+        algún mes quedó afuera por no coincidir con los totales de control.
     """
     parser = argparse.ArgumentParser(
         prog="colombia-dian-update",
@@ -467,11 +511,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 0
 
-    processed = update(args.max_gb * 1e9)
+    result = update(args.max_gb * 1e9)
+    processed = result.processed
+    # A month left out ends the run with an error, so the workflow shows it,
+    # but only after the outputs are written: the months that did match are
+    # still published.
+    exit_code = 1 if result.failed else 0
+    if result.failed:
+        logger.error(
+            "Meses dejados afuera por no coincidir con los totales de control: %s",
+            [month.remote.name for month in result.failed],
+        )
     if not processed:
-        logger.info("No hay meses nuevos ni corregidos. Las tablas ya están al día.")
+        if not result.failed:
+            logger.info(
+                "No hay meses nuevos ni corregidos. Las tablas ya están al día."
+            )
         _write_github_outputs({"updated": "false"})
-        return 0
+        return exit_code
 
     years = sorted(
         {
@@ -494,7 +551,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ),
         }
     )
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

@@ -6,7 +6,9 @@
 # mensual es nuevo o cambió, se procesan solo esos meses y los años afectados
 # (ver colombia_dian_comex/update.py); se reemplazan esos archivos en el release
 # "datos" y se commitea data/manifest.json. Si no cambió nada, termina en un
-# par de minutos sin publicar nada.
+# par de minutos sin publicar nada. Un mes que no coincide con los totales de
+# control de la DIAN se deja afuera (las tablas conservan su versión anterior)
+# y el workflow termina en rojo, después de publicar el resto.
 name: Actualizar datos
 
 on:
@@ -51,7 +53,9 @@ jobs:
         run: uv run python -m colombia_dian_comex.update
 
       - name: Publicar archivos actualizados
-        if: steps.update.outputs.updated == 'true'
+        # Si algún mes quedó afuera, el paso anterior termina con error, pero los
+        # meses que coincidieron se publican igual.
+        if: ${{ !cancelled() && steps.update.outputs.updated == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
           CHANGED_ASSETS: ${{ steps.update.outputs.changed_assets }}
@@ -65,7 +69,9 @@ jobs:
             --notes "Bases estadísticas de comercio exterior de la DIAN, un archivo por flujo y año, desde 2001. Último mes disponible: ${LAST_MONTHS}. Actualizado el ${today}; archivos de la DIAN procesados en esta actualización: ${PROCESSED_FILES}."
 
       - name: Commitear manifest
-        if: steps.update.outputs.updated == 'true'
+        # Si algún mes quedó afuera, el paso anterior termina con error, pero los
+        # meses que coincidieron se publican igual.
+        if: ${{ !cancelled() && steps.update.outputs.updated == 'true' }}
         env:
           LAST_MONTHS: ${{ steps.update.outputs.last_months }}
         run: |
