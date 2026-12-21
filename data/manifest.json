@@ -4969,6 +4969,14 @@
       "rows": 115049,
       "processed_at": "2026-11-04",
       "previous": []
+    },
+    "202610": {
+      "name": "10_Exportaciones_2026_Octubre.zip",
+      "size": 37823668,
+      "modified": "20261203150104",
+      "rows": 108094,
+      "processed_at": "2026-12-21",
+      "previous": []
     }
   }
 }
