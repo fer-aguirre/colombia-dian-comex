@@ -2471,6 +2471,14 @@
       "rows": 371689,
       "processed_at": "2026-11-23",
       "previous": []
+    },
+    "202610": {
+      "name": "10_Importaciones_2026_Octubre.zip",
+      "size": 300833000,
+      "modified": "20261222154119",
+      "rows": 366981,
+      "processed_at": "2026-12-28",
+      "previous": []
     }
   },
   "exportaciones": {
